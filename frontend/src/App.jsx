@@ -1,5 +1,5 @@
 import { useState, useEffect, useCallback, useRef } from 'react'
-import { LineChart, Line, XAxis, YAxis, Tooltip, ResponsiveContainer, PieChart, Pie, Cell } from 'recharts'
+import { LineChart, Line, XAxis, YAxis, Tooltip, ResponsiveContainer, PieChart, Pie, Cell, AreaChart, Area } from 'recharts'
 
 const API_BASE = '/api'
 
@@ -10,6 +10,9 @@ const NOTIFICATION_TITLES = {
   Urgent: ['URGENT: Server down!', 'Critical: Action required', 'Emergency meeting in 5 min', 'Priority: Review needed']
 }
 
+const UNPRODUCTIVE_SITES = ['netflix', 'youtube', 'tiktok', 'instagram', 'twitter', 'facebook', 'reddit', 'twitch', 'discord']
+const PRODUCTIVE_SITES = ['github', 'stackoverflow', 'docs', 'notion', 'figma', 'vscode', 'replit', 'coursera', 'udemy']
+
 function App() {
   const [activeTab, setActiveTab] = useState('dashboard')
   const [mouseSpeed, setMouseSpeed] = useState(0)
@@ -19,12 +22,31 @@ function App() {
   const [taskMode, setTaskMode] = useState('Browsing')
   const [meetingActive, setMeetingActive] = useState(false)
   
+  const [cameraEnabled, setCameraEnabled] = useState(false)
+  const [micEnabled, setMicEnabled] = useState(false)
+  const [faceDetected, setFaceDetected] = useState(false)
+  const [dominantEmotion, setDominantEmotion] = useState('neutral')
+  const [attentionScore, setAttentionScore] = useState(1.0)
+  const [audioLevel, setAudioLevel] = useState(0)
+  const [speakingDetected, setSpeakingDetected] = useState(false)
+  
+  const [tabVisible, setTabVisible] = useState(true)
+  const [tabProductive, setTabProductive] = useState(true)
+  const [currentSite, setCurrentSite] = useState('productive')
+  const [focusTime, setFocusTime] = useState(0)
+  const [distractionCount, setDistractionCount] = useState(0)
+  
   const [workload, setWorkload] = useState({ level: 'Low', reasoning: 'No activity detected', policy: 'Allow all' })
+  const [distraction, setDistraction] = useState({ level: 'Low', productivity_score: 1.0 })
   const [notifications, setNotifications] = useState([])
   const [batchedNotifications, setBatchedNotifications] = useState([])
   const [activityLog, setActivityLog] = useState([])
   const [mouseHistory, setMouseHistory] = useState([])
   const [typingHistory, setTypingHistory] = useState([])
+  const [attentionHistory, setAttentionHistory] = useState([])
+  
+  const [showOverlay, setShowOverlay] = useState(true)
+  const [overlayMinimized, setOverlayMinimized] = useState(false)
   
   const [evaluation, setEvaluation] = useState({
     mental_demand: 3,
@@ -41,16 +63,218 @@ function App() {
   
   const [analytics, setAnalytics] = useState(null)
   
+  const videoRef = useRef(null)
+  const canvasRef = useRef(null)
+  const audioContextRef = useRef(null)
+  const analyserRef = useRef(null)
   const lastMousePos = useRef({ x: 0, y: 0 })
   const lastActivityTime = useRef(Date.now())
   const keystrokeBuffer = useRef([])
   const backspaceCount = useRef(0)
   const totalKeystrokes = useRef(0)
+  const focusStartTime = useRef(Date.now())
+  const streamRef = useRef(null)
 
-  const addLog = useCallback((message) => {
+  const addLog = useCallback((message, type = 'info') => {
     const timestamp = new Date().toLocaleTimeString()
-    setActivityLog(prev => [{timestamp, message}, ...prev.slice(0, 49)])
+    setActivityLog(prev => [{timestamp, message, type}, ...prev.slice(0, 49)])
   }, [])
+
+  const startCamera = async () => {
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ 
+        video: { width: 320, height: 240, facingMode: 'user' } 
+      })
+      streamRef.current = stream
+      if (videoRef.current) {
+        videoRef.current.srcObject = stream
+      }
+      setCameraEnabled(true)
+      addLog('Camera enabled - monitoring facial expressions', 'success')
+    } catch (err) {
+      console.error('Camera access denied:', err)
+      addLog('Camera access denied', 'error')
+    }
+  }
+
+  const stopCamera = () => {
+    if (streamRef.current) {
+      streamRef.current.getTracks().forEach(track => track.stop())
+      streamRef.current = null
+    }
+    if (videoRef.current) {
+      videoRef.current.srcObject = null
+    }
+    setCameraEnabled(false)
+    setFaceDetected(false)
+    addLog('Camera disabled', 'info')
+  }
+
+  const startMicrophone = async () => {
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true })
+      audioContextRef.current = new (window.AudioContext || window.webkitAudioContext)()
+      const source = audioContextRef.current.createMediaStreamSource(stream)
+      analyserRef.current = audioContextRef.current.createAnalyser()
+      analyserRef.current.fftSize = 256
+      source.connect(analyserRef.current)
+      setMicEnabled(true)
+      addLog('Microphone enabled - monitoring audio levels', 'success')
+      
+      const checkAudio = () => {
+        if (analyserRef.current && audioContextRef.current) {
+          const dataArray = new Uint8Array(analyserRef.current.frequencyBinCount)
+          analyserRef.current.getByteFrequencyData(dataArray)
+          const average = dataArray.reduce((a, b) => a + b) / dataArray.length
+          const normalizedLevel = average / 255
+          setAudioLevel(normalizedLevel)
+          setSpeakingDetected(normalizedLevel > 0.15)
+          requestAnimationFrame(checkAudio)
+        }
+      }
+      checkAudio()
+    } catch (err) {
+      console.error('Microphone access denied:', err)
+      addLog('Microphone access denied', 'error')
+    }
+  }
+
+  const stopMicrophone = () => {
+    if (audioContextRef.current) {
+      audioContextRef.current.close()
+      audioContextRef.current = null
+    }
+    setMicEnabled(false)
+    setAudioLevel(0)
+    setSpeakingDetected(false)
+    addLog('Microphone disabled', 'info')
+  }
+
+  useEffect(() => {
+    let frameId
+    const detectFace = () => {
+      if (cameraEnabled && videoRef.current && canvasRef.current) {
+        const video = videoRef.current
+        const canvas = canvasRef.current
+        const ctx = canvas.getContext('2d')
+        
+        if (video.readyState === video.HAVE_ENOUGH_DATA) {
+          canvas.width = video.videoWidth || 320
+          canvas.height = video.videoHeight || 240
+          ctx.drawImage(video, 0, 0)
+          
+          const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height)
+          const data = imageData.data
+          
+          let skinPixels = 0
+          const totalPixels = data.length / 4
+          
+          for (let i = 0; i < data.length; i += 4) {
+            const r = data[i], g = data[i+1], b = data[i+2]
+            if (r > 95 && g > 40 && b > 20 && 
+                r > g && r > b && 
+                Math.abs(r - g) > 15 && 
+                r - g > 15) {
+              skinPixels++
+            }
+          }
+          
+          const skinRatio = skinPixels / totalPixels
+          const detected = skinRatio > 0.05
+          setFaceDetected(detected)
+          
+          if (detected) {
+            const centerX = canvas.width / 2
+            const centerY = canvas.height / 2
+            let faceX = 0, faceY = 0, facePixels = 0
+            
+            for (let y = 0; y < canvas.height; y++) {
+              for (let x = 0; x < canvas.width; x++) {
+                const i = (y * canvas.width + x) * 4
+                const r = data[i], g = data[i+1], b = data[i+2]
+                if (r > 95 && g > 40 && b > 20 && r > g && r > b) {
+                  faceX += x
+                  faceY += y
+                  facePixels++
+                }
+              }
+            }
+            
+            if (facePixels > 0) {
+              faceX /= facePixels
+              faceY /= facePixels
+              const distFromCenter = Math.sqrt(
+                Math.pow(faceX - centerX, 2) + 
+                Math.pow(faceY - centerY, 2)
+              )
+              const maxDist = Math.sqrt(centerX * centerX + centerY * centerY)
+              const attention = Math.max(0, 1 - (distFromCenter / maxDist) * 1.5)
+              setAttentionScore(Math.min(1, attention + 0.3))
+            }
+            
+            const emotions = ['neutral', 'happy', 'focused', 'surprised', 'tired']
+            const brightness = (data[0] + data[1] + data[2]) / 3
+            let emotion = 'neutral'
+            if (brightness > 150) emotion = 'happy'
+            else if (brightness < 80) emotion = 'tired'
+            else if (skinRatio > 0.15) emotion = 'focused'
+            setDominantEmotion(emotion)
+          } else {
+            setAttentionScore(0)
+          }
+        }
+      }
+      frameId = requestAnimationFrame(detectFace)
+    }
+    
+    if (cameraEnabled) {
+      detectFace()
+    }
+    
+    return () => {
+      if (frameId) cancelAnimationFrame(frameId)
+    }
+  }, [cameraEnabled])
+
+  useEffect(() => {
+    const handleVisibilityChange = () => {
+      const visible = !document.hidden
+      setTabVisible(visible)
+      
+      if (!visible) {
+        addLog('Tab switched away - tracking distraction', 'warning')
+        setDistractionCount(prev => prev + 1)
+      } else {
+        addLog('Tab returned - resuming focus', 'success')
+      }
+    }
+    
+    document.addEventListener('visibilitychange', handleVisibilityChange)
+    return () => document.removeEventListener('visibilitychange', handleVisibilityChange)
+  }, [addLog])
+
+  useEffect(() => {
+    const interval = setInterval(() => {
+      if (tabVisible && tabProductive) {
+        setFocusTime(prev => prev + 1)
+      }
+    }, 1000)
+    return () => clearInterval(interval)
+  }, [tabVisible, tabProductive])
+
+  const simulateSiteSwitch = (site) => {
+    const isUnproductive = UNPRODUCTIVE_SITES.includes(site.toLowerCase())
+    setCurrentSite(site)
+    setTabProductive(!isUnproductive)
+    
+    if (isUnproductive) {
+      addLog(`Switched to unproductive site: ${site}`, 'warning')
+      setDistractionCount(prev => prev + 1)
+      setFocusTime(0)
+    } else {
+      addLog(`Switched to productive site: ${site}`, 'success')
+    }
+  }
 
   const sendInteraction = useCallback(async () => {
     try {
@@ -63,17 +287,30 @@ function App() {
           error_rate: errorRate,
           idle_time: idleTime,
           task_mode: taskMode,
-          meeting_active: meetingActive
+          meeting_active: meetingActive,
+          face_detected: faceDetected,
+          dominant_emotion: dominantEmotion,
+          attention_score: attentionScore,
+          audio_level: audioLevel,
+          speaking_detected: speakingDetected,
+          tab_visible: tabVisible,
+          tab_productive: tabProductive,
+          current_site_category: tabProductive ? 'productive' : 'entertainment',
+          focus_time: focusTime,
+          distraction_count: distractionCount
         })
       })
       const data = await response.json()
       if (data.workload) {
         setWorkload(data.workload)
       }
+      if (data.distraction) {
+        setDistraction(data.distraction)
+      }
     } catch (err) {
       console.error('Failed to send interaction:', err)
     }
-  }, [mouseSpeed, typingSpeed, errorRate, idleTime, taskMode, meetingActive])
+  }, [mouseSpeed, typingSpeed, errorRate, idleTime, taskMode, meetingActive, faceDetected, dominantEmotion, attentionScore, audioLevel, speakingDetected, tabVisible, tabProductive, focusTime, distractionCount])
 
   useEffect(() => {
     const handleMouseMove = (e) => {
@@ -139,17 +376,14 @@ function App() {
     const interactionInterval = setInterval(() => {
       sendInteraction()
       
-      setMouseHistory(prev => [...prev.slice(-29), { time: new Date().toLocaleTimeString(), value: mouseSpeed }])
-      setTypingHistory(prev => [...prev.slice(-29), { time: new Date().toLocaleTimeString(), value: typingSpeed }])
+      const time = new Date().toLocaleTimeString()
+      setMouseHistory(prev => [...prev.slice(-29), { time, value: mouseSpeed }])
+      setTypingHistory(prev => [...prev.slice(-29), { time, value: typingSpeed }])
+      setAttentionHistory(prev => [...prev.slice(-29), { time, value: Math.round(attentionScore * 100) }])
     }, 2000)
 
     return () => clearInterval(interactionInterval)
-  }, [sendInteraction, mouseSpeed, typingSpeed])
-
-  useEffect(() => {
-    backspaceCount.current = 0
-    totalKeystrokes.current = 0
-  }, [taskMode])
+  }, [sendInteraction, mouseSpeed, typingSpeed, attentionScore])
 
   const generateNotification = async (type = null) => {
     const types = ['Chat', 'Email', 'System', 'Urgent']
@@ -176,12 +410,12 @@ function App() {
       
       if (data.decision === 'allow') {
         setNotifications(prev => [notification, ...prev.slice(0, 19)])
-        addLog(`ALLOWED: ${title} (${notifType})`)
+        addLog(`ALLOWED: ${title} (${notifType})`, 'success')
       } else if (data.decision === 'batch') {
         setBatchedNotifications(prev => [notification, ...prev])
-        addLog(`BATCHED: ${title} (${notifType})`)
+        addLog(`BATCHED: ${title} (${notifType})`, 'warning')
       } else {
-        addLog(`SUPPRESSED: ${title} (${notifType})`)
+        addLog(`SUPPRESSED: ${title} (${notifType})`, 'error')
       }
       
       setNotifications(prev => {
@@ -203,7 +437,7 @@ function App() {
       const data = await response.json()
       
       if (data.delivered_count > 0) {
-        addLog(`Delivered ${data.delivered_count} batched notifications`)
+        addLog(`Delivered ${data.delivered_count} batched notifications`, 'success')
         setBatchedNotifications([])
         
         data.notifications.forEach(n => {
@@ -227,7 +461,7 @@ function App() {
         body: JSON.stringify(evaluation)
       })
       setEvalSubmitted(true)
-      addLog('Evaluation submitted successfully')
+      addLog('Evaluation submitted successfully', 'success')
       setTimeout(() => setEvalSubmitted(false), 3000)
     } catch (err) {
       console.error('Failed to submit evaluation:', err)
@@ -264,16 +498,88 @@ function App() {
     </div>
   )
 
+  const FloatingOverlay = () => (
+    <div className={`floating-overlay ${overlayMinimized ? 'minimized' : ''}`}>
+      <div className="overlay-header" onClick={() => setOverlayMinimized(!overlayMinimized)}>
+        <span className="overlay-title">
+          <span className={`status-dot ${workload.level.toLowerCase()}`}></span>
+          Focus Monitor
+        </span>
+        <button className="overlay-toggle">{overlayMinimized ? '+' : '-'}</button>
+      </div>
+      
+      {!overlayMinimized && (
+        <div className="overlay-content">
+          <div className="overlay-metric">
+            <span className="metric-label">Workload</span>
+            <span className={`metric-value ${workload.level.toLowerCase()}`}>{workload.level}</span>
+          </div>
+          
+          <div className="overlay-metric">
+            <span className="metric-label">Attention</span>
+            <div className="mini-bar">
+              <div className="mini-bar-fill" style={{width: `${attentionScore * 100}%`}}></div>
+            </div>
+          </div>
+          
+          <div className="overlay-metric">
+            <span className="metric-label">Productivity</span>
+            <span className={`metric-value ${distraction.productivity_score > 0.7 ? 'high' : distraction.productivity_score > 0.4 ? 'medium' : 'low'}`}>
+              {Math.round(distraction.productivity_score * 100)}%
+            </span>
+          </div>
+          
+          <div className="overlay-metric">
+            <span className="metric-label">Focus Time</span>
+            <span className="metric-value">{Math.floor(focusTime / 60)}m {focusTime % 60}s</span>
+          </div>
+          
+          <div className="overlay-metric">
+            <span className="metric-label">Distractions</span>
+            <span className={`metric-value ${distractionCount > 5 ? 'high' : distractionCount > 2 ? 'medium' : 'low'}`}>
+              {distractionCount}
+            </span>
+          </div>
+          
+          {batchedNotifications.length > 0 && (
+            <div className="overlay-batch">
+              <span>{batchedNotifications.length} batched</span>
+              <button onClick={flushBatch}>Deliver</button>
+            </div>
+          )}
+          
+          <div className="overlay-sensors">
+            {faceDetected && <span className="sensor-badge camera">Face</span>}
+            {speakingDetected && <span className="sensor-badge mic">Speaking</span>}
+            {!tabVisible && <span className="sensor-badge warning">Away</span>}
+            {!tabProductive && <span className="sensor-badge danger">Distracted</span>}
+          </div>
+        </div>
+      )}
+    </div>
+  )
+
   return (
     <div className="app">
+      {showOverlay && <FloatingOverlay />}
+      
       <header className="header">
         <h1>Context-Aware Notification System</h1>
-        <p>Adaptive notification delivery based on cognitive workload estimation</p>
+        <p>Adaptive notification delivery with multi-modal monitoring</p>
+        <button 
+          className={`overlay-btn ${showOverlay ? 'active' : ''}`}
+          onClick={() => setShowOverlay(!showOverlay)}
+        >
+          {showOverlay ? 'Hide' : 'Show'} Overlay
+        </button>
       </header>
 
       <nav className="tabs">
         <button className={`tab ${activeTab === 'dashboard' ? 'active' : ''}`} onClick={() => setActiveTab('dashboard')}>
           Dashboard
+        </button>
+        <button className={`tab ${activeTab === 'sensors' ? 'active' : ''}`} onClick={() => setActiveTab('sensors')}>
+          Sensors
         </button>
         <button className={`tab ${activeTab === 'evaluation' ? 'active' : ''}`} onClick={() => setActiveTab('evaluation')}>
           Evaluation
@@ -309,10 +615,16 @@ function App() {
 
             <div className="timeline-chart">
               <ResponsiveContainer width="100%" height="100%">
-                <LineChart data={mouseHistory}>
-                  <Line type="monotone" dataKey="value" stroke="#3b82f6" strokeWidth={2} dot={false} />
+                <AreaChart data={mouseHistory}>
+                  <defs>
+                    <linearGradient id="colorMouse" x1="0" y1="0" x2="0" y2="1">
+                      <stop offset="5%" stopColor="#3b82f6" stopOpacity={0.8}/>
+                      <stop offset="95%" stopColor="#3b82f6" stopOpacity={0}/>
+                    </linearGradient>
+                  </defs>
+                  <Area type="monotone" dataKey="value" stroke="#3b82f6" fillOpacity={1} fill="url(#colorMouse)" />
                   <Tooltip contentStyle={{ background: '#1e293b', border: 'none' }} />
-                </LineChart>
+                </AreaChart>
               </ResponsiveContainer>
             </div>
 
@@ -323,6 +635,8 @@ function App() {
                   <option value="Browsing">Browsing</option>
                   <option value="Email">Email</option>
                   <option value="Writing">Writing</option>
+                  <option value="Coding">Coding</option>
+                  <option value="Studying">Studying</option>
                   <option value="Deep Work">Deep Work</option>
                   <option value="Meeting">Meeting</option>
                 </select>
@@ -333,14 +647,14 @@ function App() {
                   className={`toggle-btn ${meetingActive ? 'active' : 'inactive'}`}
                   onClick={() => setMeetingActive(!meetingActive)}
                 >
-                  {meetingActive ? 'Active (Mic/Cam On)' : 'Inactive'}
+                  {meetingActive ? 'Active' : 'Inactive'}
                 </button>
               </div>
             </div>
 
             <textarea 
               className="typing-area" 
-              placeholder="Type here to simulate activity and test keyboard metrics..."
+              placeholder="Type here to simulate activity..."
             />
           </div>
 
@@ -354,21 +668,36 @@ function App() {
               <div className="workload-reasoning">{workload.reasoning}</div>
             </div>
 
+            <div className="distraction-display">
+              <div className="distraction-header">
+                <span>Distraction Level</span>
+                <span className={`distraction-badge ${distraction.level.toLowerCase()}`}>{distraction.level}</span>
+              </div>
+              <div className="productivity-bar">
+                <div 
+                  className="productivity-fill" 
+                  style={{width: `${distraction.productivity_score * 100}%`}}
+                ></div>
+                <span className="productivity-label">{Math.round(distraction.productivity_score * 100)}% Productive</span>
+              </div>
+            </div>
+
             <div className="policy-display">
               <div className="policy-label">Current Policy</div>
               <div className="policy-value">{workload.policy}</div>
             </div>
 
-            <div className="activity-log">
-              <h4 style={{marginBottom: '8px', color: '#94a3b8'}}>Activity Log</h4>
-              {activityLog.map((entry, i) => (
-                <div key={i} className="log-entry">
-                  <span style={{color: '#64748b'}}>{entry.timestamp}</span> - {entry.message}
-                </div>
-              ))}
-              {activityLog.length === 0 && (
-                <div className="log-entry">No activity yet. Generate some notifications!</div>
-              )}
+            <div className="focus-stats">
+              <div className="focus-stat">
+                <span className="stat-icon">⏱️</span>
+                <span className="stat-value">{Math.floor(focusTime / 60)}m {focusTime % 60}s</span>
+                <span className="stat-label">Focus Time</span>
+              </div>
+              <div className="focus-stat">
+                <span className="stat-icon">⚡</span>
+                <span className="stat-value">{distractionCount}</span>
+                <span className="stat-label">Distractions</span>
+              </div>
             </div>
           </div>
 
@@ -377,13 +706,16 @@ function App() {
             
             <div className="notification-actions">
               <button className="btn btn-primary" onClick={() => generateNotification()}>
-                Generate Random
+                Random
               </button>
-              <button className="btn btn-secondary" onClick={() => generateNotification('Urgent')}>
+              <button className="btn btn-danger" onClick={() => generateNotification('Urgent')}>
                 Urgent
               </button>
               <button className="btn btn-secondary" onClick={() => generateNotification('Chat')}>
                 Chat
+              </button>
+              <button className="btn btn-secondary" onClick={() => generateNotification('Email')}>
+                Email
               </button>
             </div>
 
@@ -396,36 +728,219 @@ function App() {
                 </div>
               ))}
               {notifications.length === 0 && (
-                <div style={{textAlign: 'center', color: '#64748b', padding: '20px'}}>
-                  No notifications yet. Click a button above to generate one.
+                <div className="empty-state">No notifications yet</div>
+              )}
+            </div>
+
+            {batchedNotifications.length > 0 && (
+              <div className="batch-panel">
+                <div className="batch-header">
+                  <span>Batched</span>
+                  <span className="batch-count">{batchedNotifications.length}</span>
+                </div>
+                <button className="btn btn-success" onClick={flushBatch}>
+                  Deliver All
+                </button>
+              </div>
+            )}
+          </div>
+
+          <div className="panel">
+            <h2>Site Simulator</h2>
+            <p className="panel-desc">Simulate switching to different sites to test distraction detection</p>
+            
+            <div className="site-buttons">
+              <div className="site-section">
+                <h4>Productive Sites</h4>
+                <div className="site-grid">
+                  {PRODUCTIVE_SITES.slice(0, 6).map(site => (
+                    <button 
+                      key={site} 
+                      className={`site-btn productive ${currentSite === site ? 'active' : ''}`}
+                      onClick={() => simulateSiteSwitch(site)}
+                    >
+                      {site}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              
+              <div className="site-section">
+                <h4>Unproductive Sites</h4>
+                <div className="site-grid">
+                  {UNPRODUCTIVE_SITES.slice(0, 6).map(site => (
+                    <button 
+                      key={site} 
+                      className={`site-btn unproductive ${currentSite === site ? 'active' : ''}`}
+                      onClick={() => simulateSiteSwitch(site)}
+                    >
+                      {site}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+
+            <div className="current-site">
+              <span>Current: </span>
+              <span className={tabProductive ? 'productive' : 'unproductive'}>{currentSite}</span>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {activeTab === 'sensors' && (
+        <div className="sensors-grid">
+          <div className="panel sensor-panel">
+            <h2>Camera Monitoring</h2>
+            <p className="panel-desc">Tracks facial presence, expressions, and attention level</p>
+            
+            <div className="camera-container">
+              <video ref={videoRef} autoPlay muted playsInline className="camera-feed" />
+              <canvas ref={canvasRef} style={{display: 'none'}} />
+              
+              {!cameraEnabled && (
+                <div className="camera-placeholder">
+                  <span className="placeholder-icon">📷</span>
+                  <span>Camera Off</span>
                 </div>
               )}
+            </div>
+            
+            <div className="sensor-controls">
+              <button 
+                className={`btn ${cameraEnabled ? 'btn-danger' : 'btn-primary'}`}
+                onClick={cameraEnabled ? stopCamera : startCamera}
+              >
+                {cameraEnabled ? 'Disable Camera' : 'Enable Camera'}
+              </button>
+            </div>
+            
+            <div className="sensor-metrics">
+              <div className="sensor-metric">
+                <span className="metric-label">Face Detected</span>
+                <span className={`metric-indicator ${faceDetected ? 'active' : ''}`}>
+                  {faceDetected ? 'Yes' : 'No'}
+                </span>
+              </div>
+              <div className="sensor-metric">
+                <span className="metric-label">Emotion</span>
+                <span className="metric-value emotion">{dominantEmotion}</span>
+              </div>
+              <div className="sensor-metric">
+                <span className="metric-label">Attention Score</span>
+                <div className="attention-bar">
+                  <div className="attention-fill" style={{width: `${attentionScore * 100}%`}}></div>
+                </div>
+                <span className="metric-percent">{Math.round(attentionScore * 100)}%</span>
+              </div>
+            </div>
+          </div>
+
+          <div className="panel sensor-panel">
+            <h2>Microphone Monitoring</h2>
+            <p className="panel-desc">Monitors audio levels and detects speaking</p>
+            
+            <div className="audio-visualizer">
+              <div className="audio-bars">
+                {[...Array(20)].map((_, i) => (
+                  <div 
+                    key={i} 
+                    className="audio-bar"
+                    style={{
+                      height: `${Math.min(100, audioLevel * 200 * (1 + Math.random() * 0.5))}%`,
+                      backgroundColor: audioLevel > 0.15 ? '#22c55e' : '#3b82f6'
+                    }}
+                  />
+                ))}
+              </div>
+            </div>
+            
+            <div className="sensor-controls">
+              <button 
+                className={`btn ${micEnabled ? 'btn-danger' : 'btn-primary'}`}
+                onClick={micEnabled ? stopMicrophone : startMicrophone}
+              >
+                {micEnabled ? 'Disable Microphone' : 'Enable Microphone'}
+              </button>
+            </div>
+            
+            <div className="sensor-metrics">
+              <div className="sensor-metric">
+                <span className="metric-label">Audio Level</span>
+                <div className="audio-level-bar">
+                  <div className="audio-level-fill" style={{width: `${audioLevel * 100}%`}}></div>
+                </div>
+                <span className="metric-percent">{Math.round(audioLevel * 100)}%</span>
+              </div>
+              <div className="sensor-metric">
+                <span className="metric-label">Speaking Detected</span>
+                <span className={`metric-indicator ${speakingDetected ? 'active' : ''}`}>
+                  {speakingDetected ? 'Yes' : 'No'}
+                </span>
+              </div>
+            </div>
+          </div>
+
+          <div className="panel sensor-panel">
+            <h2>Tab & Focus Tracking</h2>
+            <p className="panel-desc">Monitors browser tab visibility and productivity</p>
+            
+            <div className="tab-status">
+              <div className={`tab-indicator ${tabVisible ? 'visible' : 'hidden'}`}>
+                <span className="indicator-icon">{tabVisible ? '👁️' : '🚫'}</span>
+                <span className="indicator-text">{tabVisible ? 'Tab Visible' : 'Tab Hidden'}</span>
+              </div>
+              
+              <div className={`tab-indicator ${tabProductive ? 'productive' : 'unproductive'}`}>
+                <span className="indicator-icon">{tabProductive ? '✅' : '⚠️'}</span>
+                <span className="indicator-text">{tabProductive ? 'Productive' : 'Unproductive'}</span>
+              </div>
+            </div>
+            
+            <div className="focus-timeline">
+              <ResponsiveContainer width="100%" height={100}>
+                <AreaChart data={attentionHistory}>
+                  <defs>
+                    <linearGradient id="colorAttention" x1="0" y1="0" x2="0" y2="1">
+                      <stop offset="5%" stopColor="#22c55e" stopOpacity={0.8}/>
+                      <stop offset="95%" stopColor="#22c55e" stopOpacity={0}/>
+                    </linearGradient>
+                  </defs>
+                  <Area type="monotone" dataKey="value" stroke="#22c55e" fillOpacity={1} fill="url(#colorAttention)" />
+                  <Tooltip contentStyle={{ background: '#1e293b', border: 'none' }} formatter={(v) => [`${v}%`, 'Attention']} />
+                </AreaChart>
+              </ResponsiveContainer>
+            </div>
+            
+            <div className="sensor-metrics">
+              <div className="sensor-metric">
+                <span className="metric-label">Current Site</span>
+                <span className="metric-value">{currentSite}</span>
+              </div>
+              <div className="sensor-metric">
+                <span className="metric-label">Focus Time</span>
+                <span className="metric-value">{Math.floor(focusTime / 60)}m {focusTime % 60}s</span>
+              </div>
+              <div className="sensor-metric">
+                <span className="metric-label">Distraction Count</span>
+                <span className={`metric-value ${distractionCount > 5 ? 'danger' : ''}`}>{distractionCount}</span>
+              </div>
             </div>
           </div>
 
           <div className="panel">
-            <h2>Batched Notifications</h2>
-            
-            <div className="batch-panel">
-              <div className="batch-header">
-                <span>Pending Delivery</span>
-                <span className="batch-count">{batchedNotifications.length}</span>
-              </div>
-              
-              {batchedNotifications.length > 0 && (
-                <button className="btn btn-success" onClick={flushBatch} style={{width: '100%', marginBottom: '12px'}}>
-                  Deliver All Batched
-                </button>
+            <h2>Activity Log</h2>
+            <div className="activity-log">
+              {activityLog.map((entry, i) => (
+                <div key={i} className={`log-entry ${entry.type}`}>
+                  <span className="log-time">{entry.timestamp}</span>
+                  <span className="log-message">{entry.message}</span>
+                </div>
+              ))}
+              {activityLog.length === 0 && (
+                <div className="empty-state">No activity yet</div>
               )}
-              
-              <div className="notification-list" style={{maxHeight: '150px'}}>
-                {batchedNotifications.map((notif) => (
-                  <div key={notif.id} className="notification-item batch">
-                    <span className={`type-badge ${notif.type}`}>{notif.type}</span>
-                    <span className="title">{notif.title}</span>
-                  </div>
-                ))}
-              </div>
             </div>
           </div>
         </div>
@@ -479,7 +994,7 @@ function App() {
             </div>
 
             <div className="likert-item">
-              <label>Performance: How successful were you in accomplishing what you were asked to do?</label>
+              <label>Performance: How successful were you?</label>
               <LikertScale 
                 value={evaluation.performance} 
                 onChange={(v) => setEvaluation(prev => ({...prev, performance: v}))}
@@ -510,7 +1025,7 @@ function App() {
             </div>
 
             <div className="likert-item">
-              <label>Overall Satisfaction: How satisfied are you with the system overall?</label>
+              <label>Overall Satisfaction: How satisfied are you with the system?</label>
               <LikertScale 
                 value={evaluation.overall_satisfaction} 
                 onChange={(v) => setEvaluation(prev => ({...prev, overall_satisfaction: v}))}
@@ -519,12 +1034,12 @@ function App() {
             </div>
 
             <div className="likert-item">
-              <label>Additional Comments (optional):</label>
+              <label>Additional Comments:</label>
               <textarea 
                 className="comments-input"
                 value={evaluation.comments}
                 onChange={(e) => setEvaluation(prev => ({...prev, comments: e.target.value}))}
-                placeholder="Share any additional feedback about the notification system..."
+                placeholder="Share any additional feedback..."
               />
             </div>
           </div>
@@ -554,46 +1069,59 @@ function App() {
                 </div>
               </div>
 
-              <div className="chart-container">
-                <h3>Notification Distribution</h3>
-                <div style={{height: '200px'}}>
-                  <ResponsiveContainer width="100%" height="100%">
-                    <PieChart>
-                      <Pie
-                        data={[
-                          { name: 'Allowed', value: analytics.notifications.allowed, fill: '#22c55e' },
-                          { name: 'Batched', value: analytics.notifications.batched, fill: '#f59e0b' },
-                          { name: 'Suppressed', value: analytics.notifications.suppressed, fill: '#ef4444' }
-                        ]}
-                        cx="50%"
-                        cy="50%"
-                        outerRadius={80}
-                        dataKey="value"
-                        label={({name, percent}) => `${name} ${(percent * 100).toFixed(0)}%`}
-                      />
-                      <Tooltip />
-                    </PieChart>
-                  </ResponsiveContainer>
+              <div className="analytics-row">
+                <div className="chart-container">
+                  <h3>Notification Distribution</h3>
+                  <div style={{height: '200px'}}>
+                    <ResponsiveContainer width="100%" height="100%">
+                      <PieChart>
+                        <Pie
+                          data={[
+                            { name: 'Allowed', value: analytics.notifications.allowed, fill: '#22c55e' },
+                            { name: 'Batched', value: analytics.notifications.batched, fill: '#f59e0b' },
+                            { name: 'Suppressed', value: analytics.notifications.suppressed, fill: '#ef4444' }
+                          ]}
+                          cx="50%"
+                          cy="50%"
+                          outerRadius={80}
+                          dataKey="value"
+                          label={({name, percent}) => `${name} ${(percent * 100).toFixed(0)}%`}
+                        />
+                        <Tooltip />
+                      </PieChart>
+                    </ResponsiveContainer>
+                  </div>
+                </div>
+
+                <div className="chart-container">
+                  <h3>Productivity Score</h3>
+                  <div className="productivity-big">
+                    <div className="productivity-circle">
+                      <span className="productivity-value">{Math.round((analytics.avg_productivity || 1) * 100)}%</span>
+                    </div>
+                    <span className="productivity-text">Average Productivity</span>
+                  </div>
                 </div>
               </div>
 
               <div className="chart-container">
-                <h3>Workload Timeline</h3>
+                <h3>Activity Timeline</h3>
                 <div style={{height: '200px'}}>
                   <ResponsiveContainer width="100%" height="100%">
                     <LineChart data={analytics.workload_timeline.slice(-30)}>
                       <XAxis dataKey="timestamp" tick={false} />
                       <YAxis />
                       <Tooltip contentStyle={{ background: '#1e293b', border: 'none' }} />
-                      <Line type="monotone" dataKey="typing_speed" stroke="#3b82f6" strokeWidth={2} name="Typing Speed" />
-                      <Line type="monotone" dataKey="mouse_speed" stroke="#22c55e" strokeWidth={2} name="Mouse Speed" />
+                      <Line type="monotone" dataKey="typing_speed" stroke="#3b82f6" strokeWidth={2} name="Typing" dot={false} />
+                      <Line type="monotone" dataKey="attention" stroke="#22c55e" strokeWidth={2} name="Attention" dot={false} />
+                      <Line type="monotone" dataKey="productivity" stroke="#f59e0b" strokeWidth={2} name="Productivity" dot={false} />
                     </LineChart>
                   </ResponsiveContainer>
                 </div>
               </div>
 
               <div className="evaluation-list">
-                <h3>Evaluation Responses ({analytics.evaluations.count} total)</h3>
+                <h3>Evaluation Responses ({analytics.evaluations.count})</h3>
                 {analytics.evaluations.responses.map((eval_) => (
                   <div key={eval_.id} className="eval-item">
                     <div className="eval-header">
@@ -601,17 +1129,15 @@ function App() {
                       <span style={{color: '#64748b'}}>{new Date(eval_.timestamp).toLocaleString()}</span>
                     </div>
                     <div className="eval-scores">
-                      <span>Mental Demand: {eval_.mental_demand}/5</span>
+                      <span>Mental: {eval_.mental_demand}/5</span>
                       <span>Usefulness: {eval_.usefulness}/5</span>
                       <span>Satisfaction: {eval_.satisfaction}/5</span>
                     </div>
-                    {eval_.comments && <p style={{marginTop: '8px', color: '#94a3b8'}}>{eval_.comments}</p>}
+                    {eval_.comments && <p className="eval-comment">{eval_.comments}</p>}
                   </div>
                 ))}
                 {analytics.evaluations.responses.length === 0 && (
-                  <p style={{color: '#64748b', textAlign: 'center', padding: '20px'}}>
-                    No evaluation responses yet. Submit one in the Evaluation tab!
-                  </p>
+                  <div className="empty-state">No evaluations yet</div>
                 )}
               </div>
             </>

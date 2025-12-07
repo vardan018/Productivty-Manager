@@ -9,6 +9,12 @@ class WorkloadLevel(str, Enum):
     HIGH = "High"
 
 
+class DistractionLevel(str, Enum):
+    LOW = "Low"
+    MEDIUM = "Medium"
+    HIGH = "High"
+
+
 class NotificationDecision(str, Enum):
     ALLOW = "allow"
     BATCH = "batch"
@@ -17,14 +23,15 @@ class NotificationDecision(str, Enum):
 
 class WorkloadEstimator:
     """
-    Estimates cognitive workload based on interaction signals.
+    Estimates cognitive workload based on multi-modal interaction signals.
     
-    Thresholds are based on HCI research approximations:
-    - Typing speed: Professional typists average 40-60 WPM (200-300 CPM)
-    - Mouse speed: Active interaction typically 100-500 px/sec
-    - Error rate: High cognitive load correlates with >10% backspace rate
+    Signals include:
+    - Mouse and keyboard activity
+    - Facial expressions and attention (via camera)
+    - Audio levels and speaking detection (via microphone)
+    - Tab visibility and productivity tracking
     
-    These thresholds can be tuned based on user studies.
+    Thresholds are based on HCI research approximations.
     """
     
     MOUSE_SPEED_LOW = 50
@@ -37,13 +44,26 @@ class WorkloadEstimator:
     
     IDLE_TIME_HIGH = 30.0
     
-    HIGH_ACTIVITY_MODES = ["Deep Work", "Meeting"]
-    MEDIUM_ACTIVITY_MODES = ["Email", "Writing"]
+    ATTENTION_LOW = 0.5
+    ATTENTION_HIGH = 0.8
+    
+    STRESSED_EMOTIONS = ["angry", "sad", "fearful", "disgusted"]
+    FOCUSED_EMOTIONS = ["neutral", "happy"]
+    DISTRACTED_EMOTIONS = ["surprised"]
+    
+    AUDIO_LEVEL_HIGH = 0.5
+    
+    HIGH_ACTIVITY_MODES = ["Deep Work", "Meeting", "Coding"]
+    MEDIUM_ACTIVITY_MODES = ["Email", "Writing", "Studying"]
     LOW_ACTIVITY_MODES = ["Browsing", "Idle"]
+    
+    UNPRODUCTIVE_CATEGORIES = ["entertainment", "social_media", "gaming", "streaming"]
     
     def __init__(self):
         self.current_level = WorkloadLevel.LOW
         self.reasoning = ""
+        self.distraction_level = DistractionLevel.LOW
+        self.productivity_score = 1.0
     
     def estimate(
         self,
@@ -52,16 +72,69 @@ class WorkloadEstimator:
         avg_error_rate: float,
         idle_time: float,
         task_mode: str,
-        meeting_active: bool
+        meeting_active: bool,
+        face_detected: bool = True,
+        dominant_emotion: str = "neutral",
+        attention_score: float = 1.0,
+        audio_level: float = 0.0,
+        speaking_detected: bool = False,
+        tab_visible: bool = True,
+        tab_productive: bool = True,
+        current_site_category: str = "productive",
+        focus_time: float = 0.0,
+        distraction_count: int = 0
     ) -> Tuple[WorkloadLevel, str]:
         """
-        Estimate workload level based on aggregated interaction metrics.
+        Estimate workload level based on multi-modal interaction metrics.
         
         Returns:
             Tuple of (WorkloadLevel, reasoning_string)
         """
         reasons = []
         score = 0
+        distraction_score = 0
+        
+        if not tab_visible:
+            reasons.append("Tab not visible")
+            distraction_score += 2
+        
+        if not tab_productive or current_site_category in self.UNPRODUCTIVE_CATEGORIES:
+            reasons.append(f"Unproductive site ({current_site_category})")
+            distraction_score += 3
+            self.distraction_level = DistractionLevel.HIGH
+        
+        if distraction_count > 5:
+            reasons.append(f"High distractions ({distraction_count})")
+            distraction_score += 2
+        
+        if not face_detected and tab_visible:
+            reasons.append("User not at screen")
+            distraction_score += 2
+        
+        if face_detected and attention_score < self.ATTENTION_LOW:
+            reasons.append(f"Low attention ({attention_score:.0%})")
+            distraction_score += 2
+        elif face_detected and attention_score > self.ATTENTION_HIGH:
+            reasons.append(f"High focus ({attention_score:.0%})")
+            score += 1
+        
+        if face_detected and dominant_emotion in self.STRESSED_EMOTIONS:
+            reasons.append(f"Stressed ({dominant_emotion})")
+            score += 2
+        
+        if speaking_detected and not meeting_active:
+            reasons.append("Speaking (possible distraction)")
+            distraction_score += 1
+        
+        if distraction_score >= 4:
+            self.distraction_level = DistractionLevel.HIGH
+            self.productivity_score = 0.3
+        elif distraction_score >= 2:
+            self.distraction_level = DistractionLevel.MEDIUM
+            self.productivity_score = 0.6
+        else:
+            self.distraction_level = DistractionLevel.LOW
+            self.productivity_score = 1.0
         
         if idle_time > self.IDLE_TIME_HIGH:
             reasons.append(f"High idle time ({idle_time:.0f}s)")
@@ -98,6 +171,10 @@ class WorkloadEstimator:
             reasons.append(f"Moderate mouse activity ({avg_mouse_speed:.0f} px/s)")
             score += 0.5
         
+        if focus_time > 1800:
+            reasons.append(f"Deep focus ({focus_time/60:.0f} min)")
+            score += 1
+        
         if score >= 4:
             self.current_level = WorkloadLevel.HIGH
         elif score >= 2:
@@ -109,22 +186,20 @@ class WorkloadEstimator:
         self.reasoning += f" → {self.current_level.value} workload"
         
         return self.current_level, self.reasoning
+    
+    def get_distraction_info(self) -> Tuple[DistractionLevel, float]:
+        """Get current distraction level and productivity score."""
+        return self.distraction_level, self.productivity_score
 
 
 class NotificationPolicyEngine:
     """
-    Determines notification handling based on workload level.
+    Determines notification handling based on workload and distraction levels.
     
-    Policy Rules:
-    - HIGH workload: Suppress all non-urgent, allow only Urgent
-    - MEDIUM workload: Batch most notifications for later delivery
-    - LOW workload: Allow all notifications immediately
-    
-    Notification Types by Priority:
-    - Urgent: Always allowed (except in extreme cases)
-    - Chat: Social, can be batched/suppressed
-    - Email: Can wait, batch preferred
-    - System: Low priority, suppress when busy
+    Enhanced policy considers:
+    - Cognitive workload from activity
+    - Distraction patterns from camera/tab tracking
+    - Productivity context
     """
     
     URGENT_TYPES = ["Urgent"]
@@ -134,9 +209,11 @@ class NotificationPolicyEngine:
     def __init__(self):
         self.current_policy = "Allow all"
     
-    def get_policy_description(self, workload: WorkloadLevel) -> str:
+    def get_policy_description(self, workload: WorkloadLevel, distraction: DistractionLevel = DistractionLevel.LOW) -> str:
         """Get human-readable policy description."""
-        if workload == WorkloadLevel.HIGH:
+        if distraction == DistractionLevel.HIGH:
+            return "Focus mode - minimal interruptions"
+        elif workload == WorkloadLevel.HIGH:
             return "Suppress all except urgent"
         elif workload == WorkloadLevel.MEDIUM:
             return "Batch non-urgent"
@@ -146,25 +223,28 @@ class NotificationPolicyEngine:
     def decide(
         self,
         notification_type: str,
-        workload: WorkloadLevel
+        workload: WorkloadLevel,
+        distraction: DistractionLevel = DistractionLevel.LOW
     ) -> Tuple[NotificationDecision, str]:
         """
-        Decide how to handle a notification based on current workload.
-        
-        Returns:
-            Tuple of (decision, reason)
+        Decide how to handle a notification based on workload and distraction.
         """
-        self.current_policy = self.get_policy_description(workload)
+        self.current_policy = self.get_policy_description(workload, distraction)
+        
+        if distraction == DistractionLevel.HIGH:
+            if notification_type in self.URGENT_TYPES:
+                return NotificationDecision.ALLOW, "Urgent allowed during distraction"
+            return NotificationDecision.SUPPRESS, "Suppressed: user is distracted"
         
         if workload == WorkloadLevel.HIGH:
             if notification_type in self.URGENT_TYPES:
-                return NotificationDecision.ALLOW, f"Urgent notification allowed despite high workload"
+                return NotificationDecision.ALLOW, "Urgent notification allowed despite high workload"
             else:
                 return NotificationDecision.SUPPRESS, f"Suppressed: high workload, non-urgent ({notification_type})"
         
         elif workload == WorkloadLevel.MEDIUM:
             if notification_type in self.URGENT_TYPES:
-                return NotificationDecision.ALLOW, f"Urgent notification allowed"
+                return NotificationDecision.ALLOW, "Urgent notification allowed"
             elif notification_type in self.IMPORTANT_TYPES:
                 return NotificationDecision.BATCH, f"Batched: moderate workload, can wait ({notification_type})"
             else:

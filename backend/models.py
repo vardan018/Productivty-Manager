@@ -21,6 +21,19 @@ class InteractionSample(Base):
     idle_time = Column(Float, default=0.0)
     task_mode = Column(String, default="Browsing")
     meeting_active = Column(Boolean, default=False)
+    
+    face_detected = Column(Boolean, default=False)
+    dominant_emotion = Column(String, default="neutral")
+    attention_score = Column(Float, default=1.0)
+    
+    audio_level = Column(Float, default=0.0)
+    speaking_detected = Column(Boolean, default=False)
+    
+    tab_visible = Column(Boolean, default=True)
+    tab_productive = Column(Boolean, default=True)
+    current_site_category = Column(String, default="productive")
+    focus_time = Column(Float, default=0.0)
+    distraction_count = Column(Integer, default=0)
 
 
 class Notification(Base):
@@ -60,6 +73,19 @@ class WorkloadHistory(Base):
     mouse_speed_avg = Column(Float, default=0.0)
     typing_speed_avg = Column(Float, default=0.0)
     error_rate_avg = Column(Float, default=0.0)
+    attention_score = Column(Float, default=1.0)
+    productivity_score = Column(Float, default=1.0)
+    distraction_level = Column(String, default="Low")
+
+
+class DistractionEvent(Base):
+    __tablename__ = "distraction_events"
+    
+    id = Column(Integer, primary_key=True, index=True)
+    timestamp = Column(DateTime, default=datetime.utcnow)
+    event_type = Column(String, nullable=False)
+    site_category = Column(String, nullable=True)
+    duration = Column(Float, default=0.0)
 
 
 def init_db():

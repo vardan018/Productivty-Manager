@@ -10,11 +10,11 @@ import os
 
 from models import (
     init_db, get_db, InteractionSample, Notification, 
-    EvaluationResponse, WorkloadHistory
+    EvaluationResponse, WorkloadHistory, DistractionEvent
 )
 from engine import (
     workload_estimator, policy_engine, 
-    WorkloadLevel, NotificationDecision
+    WorkloadLevel, NotificationDecision, DistractionLevel
 )
 
 app = FastAPI(title="Context-Aware Notification System")
@@ -37,6 +37,16 @@ class InteractionData(BaseModel):
     idle_time: float = 0.0
     task_mode: str = "Browsing"
     meeting_active: bool = False
+    face_detected: bool = True
+    dominant_emotion: str = "neutral"
+    attention_score: float = 1.0
+    audio_level: float = 0.0
+    speaking_detected: bool = False
+    tab_visible: bool = True
+    tab_productive: bool = True
+    current_site_category: str = "productive"
+    focus_time: float = 0.0
+    distraction_count: int = 0
 
 
 class NotificationRequest(BaseModel):
@@ -56,22 +66,32 @@ class EvaluationData(BaseModel):
     comments: Optional[str] = None
 
 
-class WorkloadResponse(BaseModel):
-    level: str
-    reasoning: str
-    policy: str
+class DistractionData(BaseModel):
+    event_type: str
+    site_category: Optional[str] = None
+    duration: float = 0.0
 
 
 @app.post("/api/interaction")
 def log_interaction(data: InteractionData, db: Session = Depends(get_db)):
-    """Log interaction sample from frontend."""
+    """Log interaction sample from frontend with multi-modal data."""
     sample = InteractionSample(
         mouse_speed=data.mouse_speed,
         typing_speed=data.typing_speed,
         error_rate=data.error_rate,
         idle_time=data.idle_time,
         task_mode=data.task_mode,
-        meeting_active=data.meeting_active
+        meeting_active=data.meeting_active,
+        face_detected=data.face_detected,
+        dominant_emotion=data.dominant_emotion,
+        attention_score=data.attention_score,
+        audio_level=data.audio_level,
+        speaking_detected=data.speaking_detected,
+        tab_visible=data.tab_visible,
+        tab_productive=data.tab_productive,
+        current_site_category=data.current_site_category,
+        focus_time=data.focus_time,
+        distraction_count=data.distraction_count
     )
     db.add(sample)
     db.commit()
@@ -84,27 +104,32 @@ def log_interaction(data: InteractionData, db: Session = Depends(get_db)):
         avg_mouse = sum(s.mouse_speed for s in samples) / len(samples)
         avg_typing = sum(s.typing_speed for s in samples) / len(samples)
         avg_error = sum(s.error_rate for s in samples) / len(samples)
-        idle_time = data.idle_time
-        task_mode = data.task_mode
-        meeting_active = data.meeting_active
+        avg_attention = sum(s.attention_score for s in samples) / len(samples)
     else:
         avg_mouse = data.mouse_speed
         avg_typing = data.typing_speed
         avg_error = data.error_rate
-        idle_time = data.idle_time
-        task_mode = data.task_mode
-        meeting_active = data.meeting_active
+        avg_attention = data.attention_score
     
     level, reasoning = workload_estimator.estimate(
         avg_mouse, avg_typing, avg_error, 
-        idle_time, task_mode, meeting_active
+        data.idle_time, data.task_mode, data.meeting_active,
+        data.face_detected, data.dominant_emotion, data.attention_score,
+        data.audio_level, data.speaking_detected,
+        data.tab_visible, data.tab_productive, data.current_site_category,
+        data.focus_time, data.distraction_count
     )
+    
+    distraction_level, productivity_score = workload_estimator.get_distraction_info()
     
     history = WorkloadHistory(
         workload_level=level.value,
         mouse_speed_avg=avg_mouse,
         typing_speed_avg=avg_typing,
-        error_rate_avg=avg_error
+        error_rate_avg=avg_error,
+        attention_score=avg_attention,
+        productivity_score=productivity_score,
+        distraction_level=distraction_level.value
     )
     db.add(history)
     db.commit()
@@ -114,9 +139,27 @@ def log_interaction(data: InteractionData, db: Session = Depends(get_db)):
         "workload": {
             "level": level.value,
             "reasoning": reasoning,
-            "policy": policy_engine.get_policy_description(level)
+            "policy": policy_engine.get_policy_description(level, distraction_level)
+        },
+        "distraction": {
+            "level": distraction_level.value,
+            "productivity_score": productivity_score
         }
     }
+
+
+@app.post("/api/distraction")
+def log_distraction(data: DistractionData, db: Session = Depends(get_db)):
+    """Log distraction event."""
+    event = DistractionEvent(
+        event_type=data.event_type,
+        site_category=data.site_category,
+        duration=data.duration
+    )
+    db.add(event)
+    db.commit()
+    
+    return {"status": "logged", "id": event.id}
 
 
 @app.post("/api/notification")
@@ -131,23 +174,20 @@ def process_notification(request: NotificationRequest, db: Session = Depends(get
         avg_typing = sum(s.typing_speed for s in samples) / len(samples)
         avg_error = sum(s.error_rate for s in samples) / len(samples)
         latest = samples[-1]
-        idle_time = latest.idle_time
-        task_mode = latest.task_mode
-        meeting_active = latest.meeting_active
+        
+        workload, _ = workload_estimator.estimate(
+            avg_mouse, avg_typing, avg_error,
+            latest.idle_time, latest.task_mode, latest.meeting_active,
+            latest.face_detected, latest.dominant_emotion, latest.attention_score,
+            latest.audio_level, latest.speaking_detected,
+            latest.tab_visible, latest.tab_productive, latest.current_site_category,
+            latest.focus_time, latest.distraction_count
+        )
     else:
-        avg_mouse = 0
-        avg_typing = 0
-        avg_error = 0
-        idle_time = 60
-        task_mode = "Browsing"
-        meeting_active = False
+        workload = WorkloadLevel.LOW
     
-    workload, _ = workload_estimator.estimate(
-        avg_mouse, avg_typing, avg_error,
-        idle_time, task_mode, meeting_active
-    )
-    
-    decision, reason = policy_engine.decide(request.type, workload)
+    distraction_level, _ = workload_estimator.get_distraction_info()
+    decision, reason = policy_engine.decide(request.type, workload, distraction_level)
     
     notification = Notification(
         title=request.title,
@@ -238,12 +278,15 @@ def submit_evaluation(data: EvaluationData, db: Session = Depends(get_db)):
 
 @app.get("/api/summary")
 def get_summary(db: Session = Depends(get_db)):
-    """Get analytics summary."""
+    """Get analytics summary with distraction data."""
     notifications = db.query(Notification).all()
     evaluations = db.query(EvaluationResponse).all()
     workload_history = db.query(WorkloadHistory).order_by(
         WorkloadHistory.timestamp.desc()
     ).limit(100).all()
+    distractions = db.query(DistractionEvent).order_by(
+        DistractionEvent.timestamp.desc()
+    ).limit(50).all()
     
     total = len(notifications)
     allowed = len([n for n in notifications if n.decision == "allow"])
@@ -251,9 +294,18 @@ def get_summary(db: Session = Depends(get_db)):
     suppressed = len([n for n in notifications if n.decision == "suppress"])
     
     workload_counts = {"Low": 0, "Medium": 0, "High": 0}
+    distraction_counts = {"Low": 0, "Medium": 0, "High": 0}
     for w in workload_history:
         if w.workload_level in workload_counts:
             workload_counts[w.workload_level] += 1
+        if hasattr(w, 'distraction_level') and w.distraction_level in distraction_counts:
+            distraction_counts[w.distraction_level] += 1
+    
+    avg_productivity = 1.0
+    if workload_history:
+        scores = [w.productivity_score for w in workload_history if hasattr(w, 'productivity_score')]
+        if scores:
+            avg_productivity = sum(scores) / len(scores)
     
     avg_eval = None
     if evaluations:
@@ -281,14 +333,28 @@ def get_summary(db: Session = Depends(get_db)):
             }
         },
         "workload_distribution": workload_counts,
+        "distraction_distribution": distraction_counts,
+        "avg_productivity": avg_productivity,
         "workload_timeline": [
             {
                 "timestamp": w.timestamp.isoformat(),
                 "level": w.workload_level,
                 "mouse_speed": w.mouse_speed_avg,
-                "typing_speed": w.typing_speed_avg
+                "typing_speed": w.typing_speed_avg,
+                "attention": getattr(w, 'attention_score', 1.0),
+                "productivity": getattr(w, 'productivity_score', 1.0)
             }
             for w in reversed(workload_history)
+        ],
+        "distractions": [
+            {
+                "id": d.id,
+                "timestamp": d.timestamp.isoformat(),
+                "event_type": d.event_type,
+                "site_category": d.site_category,
+                "duration": d.duration
+            }
+            for d in distractions[:20]
         ],
         "evaluations": {
             "count": len(evaluations),
@@ -310,7 +376,7 @@ def get_summary(db: Session = Depends(get_db)):
 
 @app.get("/api/workload")
 def get_current_workload(db: Session = Depends(get_db)):
-    """Get current workload estimate."""
+    """Get current workload estimate with multi-modal metrics."""
     samples = db.query(InteractionSample).filter(
         InteractionSample.timestamp >= datetime.utcnow() - timedelta(seconds=60)
     ).all()
@@ -320,34 +386,47 @@ def get_current_workload(db: Session = Depends(get_db)):
         avg_typing = sum(s.typing_speed for s in samples) / len(samples)
         avg_error = sum(s.error_rate for s in samples) / len(samples)
         latest = samples[-1]
-        idle_time = latest.idle_time
-        task_mode = latest.task_mode
-        meeting_active = latest.meeting_active
-    else:
-        avg_mouse = 0
-        avg_typing = 0
-        avg_error = 0
-        idle_time = 60
-        task_mode = "Browsing"
-        meeting_active = False
-    
-    level, reasoning = workload_estimator.estimate(
-        avg_mouse, avg_typing, avg_error,
-        idle_time, task_mode, meeting_active
-    )
+        
+        level, reasoning = workload_estimator.estimate(
+            avg_mouse, avg_typing, avg_error,
+            latest.idle_time, latest.task_mode, latest.meeting_active,
+            latest.face_detected, latest.dominant_emotion, latest.attention_score,
+            latest.audio_level, latest.speaking_detected,
+            latest.tab_visible, latest.tab_productive, latest.current_site_category,
+            latest.focus_time, latest.distraction_count
+        )
+        
+        distraction_level, productivity_score = workload_estimator.get_distraction_info()
+        
+        return {
+            "level": level.value,
+            "reasoning": reasoning,
+            "policy": policy_engine.get_policy_description(level, distraction_level),
+            "distraction": {
+                "level": distraction_level.value,
+                "productivity_score": productivity_score
+            },
+            "metrics": {
+                "avg_mouse_speed": avg_mouse,
+                "avg_typing_speed": avg_typing,
+                "avg_error_rate": avg_error,
+                "idle_time": latest.idle_time,
+                "task_mode": latest.task_mode,
+                "meeting_active": latest.meeting_active,
+                "face_detected": latest.face_detected,
+                "attention_score": latest.attention_score,
+                "dominant_emotion": latest.dominant_emotion,
+                "tab_visible": latest.tab_visible,
+                "tab_productive": latest.tab_productive
+            }
+        }
     
     return {
-        "level": level.value,
-        "reasoning": reasoning,
-        "policy": policy_engine.get_policy_description(level),
-        "metrics": {
-            "avg_mouse_speed": avg_mouse,
-            "avg_typing_speed": avg_typing,
-            "avg_error_rate": avg_error,
-            "idle_time": idle_time,
-            "task_mode": task_mode,
-            "meeting_active": meeting_active
-        }
+        "level": "Low",
+        "reasoning": "No recent activity",
+        "policy": "Allow all",
+        "distraction": {"level": "Low", "productivity_score": 1.0},
+        "metrics": {}
     }
 
 
