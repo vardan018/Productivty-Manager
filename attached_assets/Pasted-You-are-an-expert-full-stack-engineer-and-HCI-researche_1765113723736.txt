@@ -1,0 +1,186 @@
+You are an expert full-stack engineer and HCI researcher. Build a **Context-Aware Notification System for Multitasking** as a web-based prototype that runs well on Replit.
+
+## High-Level Goal
+Create a system that reduces cognitive overload from constant cross-device notifications by **adapting notification delivery** based on real-time **laptop interaction signals** (no wearables, no HRV, no explicit biometric processing). The system should decide whether to:
+- **ALLOW** notifications immediately
+- **BATCH** them for later delivery
+- **SUPPRESS** them temporarily
+
+## Constraints on Sensors / Signals
+Avoid human-body sensors (HRV, wearables, etc.). Only use data that a **laptop** can reasonably provide:
+
+- **Mouse / pointer**:
+  - Position over time
+  - Movement speed (distance per second)
+  - Click frequency
+- **Keyboard**:
+  - Typing speed (characters per minute)
+  - Error rate (backspace frequency, corrections)
+- **Application / screen context (simulated)**:
+  - Active “task mode” in the UI (e.g., “Writing”, “Browsing”, “Deep work”)
+  - Full-screen vs normal mode (can be simulated via a toggle in UI)
+- **Optional browser-accessible sensors**:
+  - Camera and microphone should be treated minimally (e.g., a toggle “In meeting (mic/cam on)” rather than heavy CV/ASR). Don’t implement complex ML on video/audio — just simulate “meeting active” if the user toggles it on.
+- **Idle time**:
+  - Time since last mouse/keyboard event
+
+You can simulate or approximate any OS-level info you cannot directly access in a browser by using UI toggles and state variables.
+
+## Core Components
+
+### 1. Frontend (single-page app)
+Implement a simple, clean dashboard (HTML/CSS/JS or React) with:
+
+1. **Live Activity Panel**
+   - Display:
+     - Current mouse speed (e.g., px/sec)
+     - Keystrokes per minute (KPM)
+     - Backspace count / error rate in the last N seconds
+     - Time since last interaction
+     - Current “task mode” (select via dropdown: “Deep Work”, “Browsing”, “Email”, “Meeting”)
+     - Toggle for “Meeting active” (simulating mic/cam on).
+   - Show a small timeline or rolling averages (e.g., last 60 seconds) of:
+     - Mouse movement intensity
+     - Typing intensity
+
+2. **Notification Stream Simulator**
+   - A panel that shows “incoming notifications” generated at random intervals or via a “Generate Notification” button.
+   - Each notification object should have:
+     - ID
+     - Title
+     - Type (e.g., “Chat”, “Email”, “System”, “Urgent”)
+     - Timestamp
+   - Show how each notification is handled:
+     - Immediate display (ALLOW)
+     - Stored in a “Batch for later” area with a visible badge/count
+     - Suppressed (logged but not shown to user; maybe visible in an “Activity Log”)
+
+3. **Policy & Workload View**
+   - Display the **current estimated cognitive workload level**:
+     - E.g., “Low / Medium / High”
+   - Display the **current policy decision**:
+     - “Allow all”, “Batch non-urgent”, “Suppress all except urgent”
+   - Show key rules or thresholds in a readable way so the user can understand why decisions are being made (e.g., “High typing speed + frequent backspaces + Deep Work mode → High workload → batch notifications”).
+
+4. **Evaluation Forms (for study-like usage)**
+   - A simple post-task **NASA-TLX-inspired form** (don’t need the full official scale; just approximate with 5–6 Likert questions) for:
+     - Mental Demand
+     - Temporal Demand
+     - Effort
+     - Frustration
+     - Performance (self-rated)
+   - A **Likert questionnaire** for:
+     - Usefulness of the notification behavior
+     - Non-intrusiveness
+     - Overall satisfaction
+
+### 2. Backend (FastAPI or similar in Python)
+Use Python (FastAPI) with a lightweight DB (SQLite) to handle:
+
+1. **Data Models**
+   - `InteractionSample`:
+     - timestamp
+     - mouse_speed
+     - typing_speed
+     - error_rate
+     - idle_time
+     - task_mode
+     - meeting_active (bool)
+   - `Notification`:
+     - id
+     - title
+     - type
+     - created_at
+     - decision (allow/batch/suppress)
+     - delivered_at (nullable)
+   - `EvaluationResponse`:
+     - id
+     - timestamp
+     - nasa_tlx_fields (JSON or individual columns)
+     - usefulness_score
+     - non_intrusiveness_score
+     - comments (optional)
+
+2. **API Endpoints**
+   - `POST /api/interaction` → log interaction samples sent from frontend periodically (e.g., every 1–2 seconds).
+   - `POST /api/notification` → submit a new incoming notification; backend returns decision: `allow`, `batch`, or `suppress`.
+   - `GET /api/batch` → return all batched notifications ready to be delivered.
+   - `POST /api/evaluation` → store NASA-TLX-like and usefulness form responses.
+   - `GET /api/summary` → basic analytics:
+     - Average workload over a session
+     - Distribution of decisions (allow/batch/suppress)
+     - Average task resumption time (can be simulated: e.g., track time between “notification delivered” and “user clicks ‘resume’ button” on UI).
+     - Frequency of context switches (derived from task_mode changes or simulated).
+
+### 3. Workload Estimation + Decision Engine (Python module)
+Implement a simple, interpretable **rule-based engine** (no heavy ML required) that:
+
+- Takes a recent window of `InteractionSample` data (e.g., last 30–60 seconds).
+- Computes:
+  - Average mouse speed
+  - Average typing speed
+  - Error rate
+  - Idle time
+  - Whether task_mode is “Deep Work” or “Meeting”
+- Maps these to a discrete workload:
+  - **Low**:
+    - Low typing & mouse speed OR high idle time
+  - **Medium**:
+    - Moderate activity OR less demanding modes (“Browsing”, “Email”)
+  - **High**:
+    - High typing speed + high error rate OR frequent rapid changes in task_mode OR “Deep Work”/“Meeting” with strong activity
+
+Then define a clear, documented policy:
+
+- If workload == HIGH:
+  - Suppress all non-urgent notifications.
+  - Allow only type == “Urgent”.
+- If workload == MEDIUM:
+  - Batch most notifications, deliver in bursts every X minutes (frontend can trigger batch retrieval).
+- If workload == LOW:
+  - Allow all notifications immediately.
+
+Include this logic in a class like `WorkloadEstimator` and `NotificationPolicyEngine` with docstrings and comments explaining each threshold.
+
+### 4. Data Flow
+- Frontend sends periodic interaction data via `/api/interaction`.
+- When a notification is generated (button or random), frontend calls `/api/notification` with metadata.
+- Backend:
+  - Looks up recent interaction samples.
+  - Estimates workload.
+  - Applies decision policy.
+  - Returns the decision.
+- Frontend:
+  - Displays notification, batches it, or hides it according to decision.
+  - Provides UI to “flush batched notifications” (e.g., when workload is low).
+
+### 5. Evaluation & Analytics UI
+Add a simple “Analytics” tab on the frontend that:
+- Shows counts and percentages of:
+  - Allowed vs batched vs suppressed notifications.
+- Plots (simple charts) of:
+  - Workload level over time vs number of notifications delivered.
+- Lists evaluation responses submitted via the forms.
+
+Charts can be done with a simple JS chart library or plain SVG/canvas; keep it simple and robust.
+
+### 6. Code Quality & Structure
+- Organize code into clear modules:
+  - `backend/main.py` (FastAPI app + routes)
+  - `backend/models.py` (SQLAlchemy models or equivalent)
+  - `backend/engine.py` (WorkloadEstimator + NotificationPolicyEngine)
+  - `frontend/` directory for JS/HTML/CSS or React app
+- Add comments explaining:
+  - Assumptions (e.g., simulated notifications, simulated task modes)
+  - How thresholds for workload are chosen
+  - How to extend the system later (e.g., adding more sensors or real OS-level integration)
+
+### 7. Usage Instructions
+In the README, include:
+- How to run the backend on Replit.
+- How to open the frontend.
+- How to simulate activity (typing in a text area, moving the mouse around).
+- How to generate notifications and see decisions (allow/batch/suppress).
+- How to fill the evaluation forms and view results in analytics.
+
+Build the full working prototype with this functionality and wire everything up so I can run it directly on Replit.
