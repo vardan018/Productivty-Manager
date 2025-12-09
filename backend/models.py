@@ -88,6 +88,16 @@ class DistractionEvent(Base):
     duration = Column(Float, default=0.0)
 
 
+class SystemActivity(Base):
+    __tablename__ = "system_activity"
+    
+    id = Column(Integer, primary_key=True, index=True)
+    timestamp = Column(DateTime, default=datetime.utcnow)
+    app_name = Column(String, nullable=False)
+    window_title = Column(String, nullable=True)
+    category = Column(String, default="Neutral")
+
+
 def init_db():
     Base.metadata.create_all(bind=engine)
 

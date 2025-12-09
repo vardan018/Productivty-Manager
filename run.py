@@ -20,17 +20,23 @@ def run_servers():
     signal.signal(signal.SIGTERM, cleanup)
     
     print("Starting backend server on port 8000...")
+    backend_env = os.environ.copy()
     backend_process = subprocess.Popen(
         [sys.executable, "-m", "uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000", "--reload"],
-        cwd="backend"
+        cwd="backend",
+        env=backend_env
     )
     
     time.sleep(2)
     
     print("Starting frontend dev server on port 5000...")
+    frontend_env = os.environ.copy()
+    # Force arm64 execution to match installed node modules if python is x86_64
+    frontend_cmd = ["arch", "-arm64", "npm", "run", "dev"]
     frontend_process = subprocess.Popen(
-        ["npm", "run", "dev"],
-        cwd="frontend"
+        frontend_cmd,
+        cwd="frontend",
+        env=frontend_env
     )
     
     try:

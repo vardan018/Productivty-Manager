@@ -1,0 +1,8 @@
+Testing export internal...
+[Export] FAILED: (sqlite3.OperationalError) no such column: interaction_samples.face_detected
+[SQL: SELECT interaction_samples.id AS interaction_samples_id, interaction_samples.timestamp AS interaction_samples_timestamp, interaction_samples.mouse_speed AS interaction_samples_mouse_speed, interaction_samples.typing_speed AS interaction_samples_typing_speed, interaction_samples.error_rate AS interaction_samples_error_rate, interaction_samples.idle_time AS interaction_samples_idle_time, interaction_samples.task_mode AS interaction_samples_task_mode, interaction_samples.meeting_active AS interaction_samples_meeting_active, interaction_samples.face_detected AS interaction_samples_face_detected, interaction_samples.dominant_emotion AS interaction_samples_dominant_emotion, interaction_samples.attention_score AS interaction_samples_attention_score, interaction_samples.audio_level AS interaction_samples_audio_level, interaction_samples.speaking_detected AS interaction_samples_speaking_detected, interaction_samples.tab_visible AS interaction_samples_tab_visible, interaction_samples.tab_productive AS interaction_samples_tab_productive, interaction_samples.current_site_category AS interaction_samples_current_site_category, interaction_samples.focus_time AS interaction_samples_focus_time, interaction_samples.distraction_count AS interaction_samples_distraction_count 
+FROM interaction_samples 
+WHERE interaction_samples.timestamp >= ?]
+[parameters: ('2023-10-27 10:00:00.000000',)]
+(Background on this error at: https://sqlalche.me/e/20/e3q8)
+FAILURE: Export returned None

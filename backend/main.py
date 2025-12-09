@@ -10,8 +10,11 @@ import os
 
 from models import (
     init_db, get_db, InteractionSample, Notification, 
-    EvaluationResponse, WorkloadHistory, DistractionEvent
+    EvaluationResponse, WorkloadHistory, DistractionEvent, SystemActivity
 )
+from monitor import monitor
+from scoring import scorer
+from exporter import export_session_data
 from engine import (
     workload_estimator, policy_engine, 
     WorkloadLevel, NotificationDecision, DistractionLevel
@@ -27,7 +30,31 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+class SessionStart(BaseModel):
+    start_time: str
+
+@app.post("/api/session/start")
+def start_session(data: SessionStart):
+    # For now, simplistic approach: just logging start
+    return {"status": "started", "timestamp": data.start_time}
+
+@app.post("/api/session/end")
+def end_session(data: SessionStart):
+    # Trigger export
+    path = export_session_data(data.start_time)
+    if path:
+        return {"status": "exported", "path": str(path)}
+    raise HTTPException(status_code=500, detail="Export failed")
+
 init_db()
+
+@app.on_event("startup")
+def startup_event():
+    monitor.start()
+
+@app.on_event("shutdown")
+def shutdown_event():
+    monitor.stop()
 
 
 class InteractionData(BaseModel):
@@ -72,9 +99,41 @@ class DistractionData(BaseModel):
     duration: float = 0.0
 
 
+
+@app.get("/api/system-activity/summary")
+def get_system_summary(db: Session = Depends(get_db)):
+    # Get activity from last hour
+    hour_ago = datetime.utcnow() - timedelta(hours=1)
+    activities = db.query(SystemActivity).filter(SystemActivity.timestamp > hour_ago).all()
+    
+    summary = {}
+    for act in activities:
+        if act.app_name not in summary:
+            summary[act.app_name] = {"count": 0, "category": act.category}
+        summary[act.app_name]["count"] += 1
+        
+    return summary
+
+@app.get("/api/system-activity/latest")
+def get_latest_activity(db: Session = Depends(get_db)):
+    latest = db.query(SystemActivity).order_by(SystemActivity.timestamp.desc()).first()
+    if not latest:
+        return {"app_name": "Waiting...", "window_title": "", "category": "Neutral"}
+    return {
+        "app_name": latest.app_name,
+        "window_title": latest.window_title,
+        "category": latest.category
+    }
+
+@app.get("/api/system-activity/windows")
+def get_all_windows():
+    return {"windows": monitor.last_windows}
+
+
 @app.post("/api/interaction")
 def log_interaction(data: InteractionData, db: Session = Depends(get_db)):
     """Log interaction sample from frontend with multi-modal data."""
+    print(f"[API] Received Interaction: Face={data.face_detected}, Audio={data.audio_level}, Mouse={data.mouse_speed}")
     sample = InteractionSample(
         mouse_speed=data.mouse_speed,
         typing_speed=data.typing_speed,
@@ -134,6 +193,17 @@ def log_interaction(data: InteractionData, db: Session = Depends(get_db)):
     db.add(history)
     db.commit()
     
+    # Calculate Live Score
+    # Fetch full system activity (including window title for context)
+    latest_system_record = get_latest_activity(db)
+    # Ensure it's a dictionary (since get_latest_activity returns a dict)
+    system_data = latest_system_record if isinstance(latest_system_record, dict) else {
+        "category": "Neutral", "app_name": "", "window_title": ""
+    }
+    
+    score_result = scorer.calculate(data.dict(), system_data)
+    print(f"[API] Live Score: {score_result['score']} | {score_result['factors']}")
+    
     return {
         "status": "logged",
         "workload": {
@@ -144,7 +214,8 @@ def log_interaction(data: InteractionData, db: Session = Depends(get_db)):
         "distraction": {
             "level": distraction_level.value,
             "productivity_score": productivity_score
-        }
+        },
+        "live_score": score_result
     }
 
 
